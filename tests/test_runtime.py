@@ -114,3 +114,48 @@ def test_exact_topk_tail_kl_nonnegative():
 
     assert abs(kl_zero.item()) < 1e-4
     assert kl_shifted.item() > 0.0
+
+@pytest.mark.parametrize("split_k", [1, 2, 4, 8])
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_triton_splitk_and_fused_bias(split_k: int, with_bias: bool):
+    from subbit.format import pack_binary_matrix
+    from subbit.kernel import binary_gemv, binary_gemv_reference
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    torch.manual_seed(42)
+    m, k = 256, 4096
+    w = (torch.randint(0, 2, (m, k), device=device, dtype=torch.float16) * 2 - 1)
+    w_packed = pack_binary_matrix(w)
+    x = torch.randn(1, 1, k, device=device, dtype=torch.float16)
+    in_scale = torch.randn(k, device=device, dtype=torch.float16) * 0.1
+    out_scale = torch.randn(m, device=device, dtype=torch.float16) * 0.1
+    bias = torch.randn(m, device=device, dtype=torch.float16) if with_bias else None
+
+    y_ref = binary_gemv_reference(x, w_packed, out_scale=out_scale, in_scale=in_scale, bias=bias)
+    y_out = binary_gemv(
+        x, w_packed, out_scale=out_scale, in_scale=in_scale, bias=bias, split_k=split_k
+    )
+
+    assert torch.allclose(y_out, y_ref, atol=2e-2, rtol=2e-2)
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_graph_decode_matches_eager():
+    from subbit.model import SubBitConfig, SubBitForCausalLM
+
+    torch.manual_seed(0)
+    cfg = SubBitConfig(
+        vocab_size=256,
+        hidden_size=256,
+        intermediate_size=512,
+        num_layers=2,
+        num_heads=4,
+        rank=64,
+        max_seq_len=64,
+        mode="littlebit",
+    )
+    model = SubBitForCausalLM(cfg, device="cuda").eval()
+    prompt = torch.randint(0, cfg.vocab_size, (1, 8), device="cuda")
+
+    tokens_eager, _ = model.generate_with_metrics(prompt, max_new_tokens=16, use_cuda_graph=False)
+    tokens_graph, _ = model.generate_with_metrics(prompt, max_new_tokens=16, use_cuda_graph=True)
+    assert tokens_graph == tokens_eager

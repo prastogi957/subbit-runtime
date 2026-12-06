@@ -140,12 +140,9 @@ class FactorizedBinaryLinear(nn.Module):
 
     def project_latent(self, x: torch.Tensor) -> torch.Tensor:
         return binary_gemv(x, self.V_packed_t, out_scale=self.l, in_scale=self.g)
-
+    
     def reconstruct_from_latent(self, z: torch.Tensor) -> torch.Tensor:
-        y = binary_gemv(z, self.U_packed_t, out_scale=self.h, in_scale=None)
-        if self.bias is not None:
-            y = y + self.bias.to(y.dtype)
-        return y
+        return binary_gemv(z, self.U_packed_t, out_scale=self.h, in_scale=None, bias=self.bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         z = self.project_latent(x)
@@ -199,6 +196,18 @@ class LatentKVCache:
         self.k_latents[layer_idx][:, self.seq_len : end, :] = z_k
         self.v_latents[layer_idx][:, self.seq_len : end, :] = z_v
         return self.k_latents[layer_idx][:, :end, :], self.v_latents[layer_idx][:, :end, :]
+
+    def update_static(
+        self,
+        layer_idx: int,
+        z_k: torch.Tensor,
+        z_v: torch.Tensor,
+        cache_pos: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """CUDA-Graph-safe static-shape KV update using a 1-element GPU position tensor."""
+        self.k_latents[layer_idx].index_copy_(1, cache_pos, z_k)
+        self.v_latents[layer_idx].index_copy_(1, cache_pos, z_v)
+        return self.k_latents[layer_idx], self.v_latents[layer_idx]
 
     def advance(self, num_tokens: int) -> None:
         self.seq_len += num_tokens
