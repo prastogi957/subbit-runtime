@@ -135,3 +135,8 @@ def reload_checkpoint(req: ReloadRequest):
         raise HTTPException(status_code=404, detail=f"No safetensors found in {target}")
     state.load_or_bootstrap(target)
     return {"status": "reloaded", "checkpoint_dir": str(target), "model_version": state.model.config.model_version}
+
+def main() -> None:
+    import uvicorn
+
+    uvicorn.run("subbit.server:app", host="127.0.0.1", port=8000)
