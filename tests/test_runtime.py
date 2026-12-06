@@ -78,3 +78,39 @@ def test_fastapi_endpoints(tmp_path: Path, monkeypatch):
         body = resp.json()
         assert body["usage"]["completion_tokens"] == 8
         assert "decode_tok_s" in body["runtime_metrics"]
+
+def test_ste_quant_linear_pack_equivalence():
+    from subbit.quantize import STEQuantLinear
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    torch.manual_seed(0)
+    dense = nn.Linear(128, 64, bias=True, device=device, dtype=torch.float16)
+    calib_x = torch.randn(256, 128, device=device, dtype=torch.float32)
+    h_cpu = ((calib_x.t() @ calib_x) / calib_x.shape[0]).cpu()
+
+    ste = STEQuantLinear(dense, h_cpu=h_cpu, rank=64, mode="littlebit").to(device)
+    packed = ste.to_packed()
+
+    assert packed.weight_bytes() < dense.weight.nbytes
+    x_test = torch.randn(4, 128, device=device, dtype=torch.float16)
+    with torch.no_grad():
+        y_ste = ste(x_test.float())
+        y_packed = packed(x_test).float()
+
+    rel_diff = (y_ste - y_packed).norm() / y_ste.norm().clamp_min(1e-6)
+    assert rel_diff.item() < 0.02
+
+
+def test_exact_topk_tail_kl_nonnegative():
+    from subbit.quantize import _exact_topk_tail_kl
+
+    torch.manual_seed(0)
+    t_logits = torch.randn(2, 16, 256)
+    t_lse = torch.logsumexp(t_logits, dim=-1)
+    t_vals, t_ids = torch.topk(t_logits, k=64, dim=-1)
+
+    kl_zero = _exact_topk_tail_kl(t_logits, t_vals, t_ids, t_lse)
+    kl_shifted = _exact_topk_tail_kl(t_logits + 0.5 * torch.randn_like(t_logits), t_vals, t_ids, t_lse)
+
+    assert abs(kl_zero.item()) < 1e-4
+    assert kl_shifted.item() > 0.0

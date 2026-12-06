@@ -15,8 +15,8 @@ FactorMode = Literal["littlebit", "nanoquant"]
 class FactorizedBinaryLinear(nn.Module):
     """
     Unified low-rank binary linear layer:
-      * mode="littlebit": y = h * (U_sign @ (l * (V_sign^T @ (g * x))))
-      * mode="nanoquant": y = h * (U_sign @ (V_sign^T @ (g * x)))   (l omitted)
+      * mode="littlebit": y = h * (U_sign @ (l * (V_sign^T @ (g * x)))) + bias
+      * mode="nanoquant": y = h * (U_sign @ (V_sign^T @ (g * x))) + bias
     """
 
     def __init__(
@@ -25,6 +25,7 @@ class FactorizedBinaryLinear(nn.Module):
         out_features: int,
         rank: int,
         mode: FactorMode = "littlebit",
+        bias: bool = False,
         device: str = "cuda",
         init_random: bool = True,
     ):
@@ -71,49 +72,80 @@ class FactorizedBinaryLinear(nn.Module):
                 else None,
             )
 
+        self.register_buffer(
+            "bias",
+            torch.zeros((out_features,), device=device, dtype=torch.float16) if bias else None,
+        )
+
     @classmethod
     def from_dense_svd(
         cls, linear: nn.Linear, rank: int, mode: FactorMode = "nanoquant"
     ) -> "FactorizedBinaryLinear":
-        """Fast SVD-based initialization to convert an existing dense nn.Linear layer."""
+        """SVD-based binary factorization with Frobenius-optimal rescaling."""
         w = linear.weight.detach().float()
         out_features, in_features = w.shape
         device = str(w.device)
 
+        # Clamp rank safely to a valid multiple of 32 <= min(in, out)
+        max_valid_rank = (min(in_features, out_features) // 32) * 32
+        eff_rank = max(32, min(rank, max_valid_rank))
+
         u, s, vh = torch.linalg.svd(w, full_matrices=False)
-        u_r, s_r, v_t_r = u[:, :rank], s[:rank], vh[:rank, :]
+        u_r, s_r, v_t_r = u[:, :eff_rank], s[:eff_rank], vh[:eff_rank, :]
 
         if mode == "littlebit":
-            h = u_r.abs().mean(dim=1).to(torch.float16)
-            g = v_t_r.abs().mean(dim=0).to(torch.float16)
-            l_vec = s_r.to(torch.float16)
+            h = u_r.abs().mean(dim=1)
+            g = v_t_r.abs().mean(dim=0)
+            l_vec = s_r
         else:
             sqrt_s = torch.sqrt(s_r.clamp_min(1e-8))
             u_w = u_r * sqrt_s[None, :]
             v_w_t = sqrt_s[:, None] * v_t_r
-            h = u_w.abs().mean(dim=1).to(torch.float16)
-            g = v_w_t.abs().mean(dim=0).to(torch.float16)
+            h = u_w.abs().mean(dim=1)
+            g = v_w_t.abs().mean(dim=0)
             l_vec = None
 
         u_sign = torch.where(u_r >= 0, 1.0, -1.0)
         v_sign_t = torch.where(v_t_r >= 0, 1.0, -1.0)
 
-        layer = cls(in_features, out_features, rank, mode=mode, device=device, init_random=False)
+        # Fold global Frobenius-optimal scalar alpha into h to preserve activation scale
+        if l_vec is not None:
+            w_hat = (h[:, None] * u_sign) @ (l_vec[:, None] * (v_sign_t * g[None, :]))
+        else:
+            w_hat = (h[:, None] * u_sign) @ (v_sign_t * g[None, :])
+        alpha = (w * w_hat).sum() / w_hat.pow(2).sum().clamp_min(1e-8)
+        h = (h * alpha).to(torch.float16)
+        g = g.to(torch.float16)
+        l_fp16 = l_vec.to(torch.float16) if l_vec is not None else None
+
+        has_bias = linear.bias is not None
+        layer = cls(
+            in_features,
+            out_features,
+            eff_rank,
+            mode=mode,
+            bias=has_bias,
+            device=device,
+            init_random=False,
+        )
         layer.V_packed_t.copy_(pack_binary_matrix(v_sign_t))
         layer.U_packed_t.copy_(pack_binary_matrix(u_sign))
         layer.g.copy_(g)
         layer.h.copy_(h)
-        if l_vec is not None and layer.l is not None:
-            layer.l.copy_(l_vec)
+        if l_fp16 is not None and layer.l is not None:
+            layer.l.copy_(l_fp16)
+        if has_bias and layer.bias is not None:
+            layer.bias.copy_(linear.bias.detach().to(device=device, dtype=torch.float16))
         return layer
 
     def project_latent(self, x: torch.Tensor) -> torch.Tensor:
-        """Stage 1 only: project hidden state x into compressed rank-r latent space."""
         return binary_gemv(x, self.V_packed_t, out_scale=self.l, in_scale=self.g)
 
     def reconstruct_from_latent(self, z: torch.Tensor) -> torch.Tensor:
-        """Stage 2 only: reconstruct full output projection from rank-r latent vector z."""
-        return binary_gemv(z, self.U_packed_t, out_scale=self.h, in_scale=None)
+        y = binary_gemv(z, self.U_packed_t, out_scale=self.h, in_scale=None)
+        if self.bias is not None:
+            y = y + self.bias.to(y.dtype)
+        return y
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         z = self.project_latent(x)
@@ -123,11 +155,12 @@ class FactorizedBinaryLinear(nn.Module):
         total = self.V_packed_t.nbytes + self.U_packed_t.nbytes + self.g.nbytes + self.h.nbytes
         if self.l is not None:
             total += self.l.nbytes
+        if self.bias is not None:
+            total += self.bias.nbytes
         return total
 
     def effective_bpw(self) -> float:
         return (self.weight_bytes() * 8.0) / (self.in_features * self.out_features)
-
 
 class LatentKVCache:
     """
