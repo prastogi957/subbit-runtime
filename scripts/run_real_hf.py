@@ -13,7 +13,24 @@ from safetensors.torch import save_file
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from subbit.layers import FactorizedBinaryLinear
+from subbit.telemetry import emit_telemetry_record
 from subbit.quantize import evaluate_perplexity, quantize_model_blockwise
+
+
+def _load_fp16_causal_lm(model_name: str, offload: bool) -> nn.Module:
+    """Load directly in FP16 with low_cpu_mem_usage to avoid FP32 RAM spikes."""
+    try:
+        model = AutoModelForCausalLM.from_pretrained(
+            model_name, dtype=torch.float16, low_cpu_mem_usage=True
+        )
+    except TypeError:
+        model = AutoModelForCausalLM.from_pretrained(
+            model_name, torch_dtype=torch.float16, low_cpu_mem_usage=True
+        )
+    if not offload:
+        model = model.to(device="cuda", dtype=torch.float16)
+    model.eval()
+    return model
 
 
 @torch.inference_mode()
@@ -60,17 +77,23 @@ def main() -> None:
     parser.add_argument("--distill-steps", type=int, default=120, help="End-to-end pure KL distillation steps")
     parser.add_argument("--calib-samples", type=int, default=128)
     parser.add_argument("--seq-len", type=int, default=128)
+    parser.add_argument("--batch-size", type=int, default=4, help="Calibration mini-batch size")
     parser.add_argument("--protect-first", type=int, default=0, help="Keep first N outlier blocks in FP16")
     parser.add_argument("--protect-last", type=int, default=0, help="Keep last N outlier blocks in FP16")
+    parser.add_argument("--offload", action="store_true", help="Stream blocks from CPU RAM to GPU for 1.5B-3B+ models")
+    parser.add_argument("--skip-fp16-baseline", action="store_true", help="Skip FP16 perplexity/generation baseline")
+    parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-tokens", type=int, default=48)
     parser.add_argument("--save-dir", type=str, default=None, help="Optional directory to persist packed safetensors")
     parser.add_argument("--prompt", default="Explain what GPU memory bandwidth is in two short sentences.")
+    parser.add_argument("--telemetry-dir", type=str, default="telemetry/bronze", help="Directory to append Bronze JSONL telemetry records")
     args = parser.parse_args()
 
-    print(f"Loading {args.model} onto {torch.cuda.get_device_name(0)}...")
+    torch.manual_seed(args.seed)
+    target_loc = "CPU RAM (block offload -> CUDA)" if args.offload else torch.cuda.get_device_name(0)
+    print(f"Loading {args.model} onto {target_loc}...")
     tokenizer = AutoTokenizer.from_pretrained(args.model)
-    model = AutoModelForCausalLM.from_pretrained(args.model).to(device="cuda", dtype=torch.float16)
-    model.eval()
+    model = _load_fp16_causal_lm(args.model, offload=args.offload)
 
     print("Loading WikiText-2 calibration & evaluation splits...")
     wt_train = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="train")["text"]
@@ -84,17 +107,28 @@ def main() -> None:
     orig_total_bytes, total_linear_params = _total_decoder_linear_stats(model)
 
     # 1. FP16 Baseline
-    fp16_ppl = evaluate_perplexity(model, tokenizer, wt_test)
-    fp16_text, fp16_tok_s, fp16_vram = run_generation(model, tokenizer, args.prompt, args.max_tokens)
-    print("\n=== FP16 Baseline ===")
-    print(f"WikiText-2 PPL: {fp16_ppl:.2f} | Peak VRAM: {fp16_vram:.1f} MB | Speed: {fp16_tok_s:.2f} tok/s")
-    print(f"Output        : {fp16_text.strip()}")
+    fp16_ppl: float | None = None
+    if not args.skip_fp16_baseline:
+        fp16_ppl = evaluate_perplexity(
+            model, tokenizer, wt_test, offload=args.offload, device="cuda"
+        )
+        print("\n=== FP16 Baseline ===")
+        if args.offload:
+            print(f"WikiText-2 PPL: {fp16_ppl:.2f} (computed via block-offload streaming)")
+        else:
+            fp16_text, fp16_tok_s, fp16_vram = run_generation(
+                model, tokenizer, args.prompt, args.max_tokens
+            )
+            print(
+                f"WikiText-2 PPL: {fp16_ppl:.2f} | Peak VRAM: {fp16_vram:.1f} MB | Speed: {fp16_tok_s:.2f} tok/s"
+            )
+            print(f"Output        : {fp16_text.strip()}")
 
-    # 2. Hessian-Weighted Block-Wise Reconstruction + Pure Top-64 KL Distillation
+    # 2. Hessian-Weighted Block-Wise Reconstruction + Exact Top-64 KL Distillation
     print(
-        f"\nRunning Hessian PTQ (mode={args.mode}, rank={args.rank}, "
+        f"\nRunning Hessian PTQ (mode={args.mode}, rank={args.rank}, offload={args.offload}, "
         f"block_steps={args.steps}, distill_steps={args.distill_steps}, "
-        f"calib={args.calib_samples}x{args.seq_len}, protected={sorted(skip_blocks)})..."
+        f"calib={args.calib_samples}x{args.seq_len}, bs={args.batch_size}, protected={sorted(skip_blocks)})..."
     )
     t_conv = time.perf_counter()
     count, dense_b, packed_b, errs = quantize_model_blockwise(
@@ -107,8 +141,12 @@ def main() -> None:
         distill_steps=args.distill_steps,
         num_samples=args.calib_samples,
         seq_len=args.seq_len,
+        batch_size=args.batch_size,
         skip_blocks=skip_blocks or None,
+        offload=args.offload,
+        device="cuda",
     )
+    elapsed_conv = time.perf_counter() - t_conv
     gc.collect()
     torch.cuda.empty_cache()
 
@@ -117,19 +155,47 @@ def main() -> None:
     overall_bpw = (new_total_bytes * 8.0) / max(total_linear_params, 1)
     mean_err = (sum(errs) / len(errs) * 100.0) if errs else 0.0
     print(
-        f"\nReplaced {count} layers in {time.perf_counter() - t_conv:.1f}s | "
+        f"\nReplaced {count} layers in {elapsed_conv:.1f}s | "
         f"Compressed layers: {dense_b / 1024**2:.1f} MB -> {packed_b / 1024**2:.1f} MB ({compressed_bpw:.2f} BPW) | "
         f"Total decoder linear: {orig_total_bytes / 1024**2:.1f} MB -> {new_total_bytes / 1024**2:.1f} MB ({overall_bpw:.2f} BPW) | "
         f"Mean Compressed Block RelErr: {mean_err:.1f}%"
     )
 
-    # 3. Calibrated Sub-1-Bit Evaluation
-    sub1_ppl = evaluate_perplexity(model, tokenizer, wt_test)
+    # 3. Calibrated Sub-1-Bit Evaluation (entire compressed model runs on GPU)
+    sub1_ppl = evaluate_perplexity(model, tokenizer, wt_test, offload=False, device="cuda")
     sub1_text, sub1_tok_s, sub1_vram = run_generation(model, tokenizer, args.prompt, args.max_tokens)
     print(f"\n=== subbit-runtime ({args.mode}, rank={args.rank}, KL={args.distill_steps}) ===")
     print(f"WikiText-2 PPL: {sub1_ppl:.2f} | Peak VRAM: {sub1_vram:.1f} MB | Speed: {sub1_tok_s:.2f} tok/s")
     print(f"Output        : {sub1_text.strip()}")
 
+    if args.telemetry_dir:
+        t_path = emit_telemetry_record(
+            record_type="hf_ptq_runs",
+            output_dir=args.telemetry_dir,
+            metrics={
+                "base_model": args.model,
+                "mode": args.mode,
+                "rank": args.rank,
+                "offload": args.offload,
+                "block_steps": args.steps,
+                "distill_steps": args.distill_steps,
+                "calib_samples": args.calib_samples,
+                "seq_len": args.seq_len,
+                "protected_blocks": len(skip_blocks),
+                "replaced_layers": count,
+                "orig_linear_mb": round(orig_total_bytes / 1024**2, 3),
+                "packed_linear_mb": round(new_total_bytes / 1024**2, 3),
+                "compressed_layer_bpw": round(compressed_bpw, 4),
+                "overall_decoder_bpw": round(overall_bpw, 4),
+                "mean_block_rel_err_pct": round(mean_err, 3),
+                "fp16_ppl": round(fp16_ppl, 3) if fp16_ppl is not None else None,
+                "subbit_ppl": round(sub1_ppl, 3),
+                "subbit_tok_s": round(sub1_tok_s, 3),
+                "subbit_peak_vram_mb": round(sub1_vram, 2),
+                "quantize_wall_sec": round(elapsed_conv, 2),
+            },
+        )
+        print(f"Logged telemetry -> {t_path}")
     # 4. Optional Checkpoint Persistence
     if args.save_dir:
         out_dir = Path(args.save_dir)
@@ -141,10 +207,11 @@ def main() -> None:
             "base_model": args.model,
             "mode": args.mode,
             "rank": args.rank,
+            "offload": args.offload,
             "protected_blocks": sorted(skip_blocks),
             "compressed_layer_bpw": round(compressed_bpw, 3),
             "overall_decoder_bpw": round(overall_bpw, 3),
-            "fp16_ppl": round(fp16_ppl, 2),
+            "fp16_ppl": round(fp16_ppl, 2) if fp16_ppl is not None else None,
             "subbit_ppl": round(sub1_ppl, 2),
         }
         (out_dir / "subbit_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")

@@ -159,3 +159,90 @@ def test_cuda_graph_decode_matches_eager():
     tokens_eager, _ = model.generate_with_metrics(prompt, max_new_tokens=16, use_cuda_graph=False)
     tokens_graph, _ = model.generate_with_metrics(prompt, max_new_tokens=16, use_cuda_graph=True)
     assert tokens_graph == tokens_eager
+
+def test_quantize_blockwise_cpu_offload():
+    from types import SimpleNamespace
+    from subbit.layers import FactorizedBinaryLinear
+    from subbit.quantize import quantize_model_blockwise
+
+    class _DummyBlock(nn.Module):
+        def __init__(self, dim: int):
+            super().__init__()
+            self.norm = nn.LayerNorm(dim)
+            self.fc1 = nn.Linear(dim, dim, bias=False)
+            self.fc2 = nn.Linear(dim, dim, bias=False)
+
+        def forward(self, x, **_kwargs):
+            return x + self.fc2(torch.relu(self.fc1(self.norm(x))))
+
+    class _DummyCausalLM(nn.Module):
+        def __init__(self, vocab: int = 128, dim: int = 64):
+            super().__init__()
+            self.model = nn.Module()
+            self.model.embed_tokens = nn.Embedding(vocab, dim)
+            self.model.layers = nn.ModuleList([_DummyBlock(dim), _DummyBlock(dim)])
+            self.model.norm = nn.LayerNorm(dim)
+            self.lm_head = nn.Linear(dim, vocab, bias=False)
+
+        def get_input_embeddings(self):
+            return self.model.embed_tokens
+
+        def get_output_embeddings(self):
+            return self.lm_head
+
+        def forward(self, input_ids, **_kwargs):
+            h = self.model.embed_tokens(input_ids)
+            for layer in self.model.layers:
+                h = layer(h)
+            return SimpleNamespace(logits=self.lm_head(self.model.norm(h)))
+
+    class _DummyTokenizer:
+        def __call__(self, _text, return_tensors="pt", add_special_tokens=False):
+            return {"input_ids": torch.randint(0, 128, (1, 128))}
+
+    torch.manual_seed(0)
+    target_dev = "cuda" if torch.cuda.is_available() else "cpu"
+    model = _DummyCausalLM().to(device="cpu", dtype=torch.float16).eval()
+
+    count, dense_b, packed_b, errs = quantize_model_blockwise(
+        model,
+        _DummyTokenizer(),
+        ["synthetic calibration text"] * 4,
+        rank=32,
+        mode="littlebit",
+        block_steps=10,
+        distill_steps=4,
+        num_samples=4,
+        seq_len=16,
+        batch_size=2,
+        offload=True,
+        device=target_dev,
+    )
+
+    assert count == 4
+    assert packed_b < dense_b
+    assert len(errs) == 2
+    assert isinstance(model.model.layers[0].fc1, FactorizedBinaryLinear)
+    assert next(model.parameters()).device.type == target_dev
+
+
+def test_telemetry_emit_jsonl_schema(tmp_path):
+    import json
+    from subbit.telemetry import emit_telemetry_record
+
+    out_path = emit_telemetry_record(
+        record_type="hf_ptq_runs",
+        output_dir=tmp_path,
+        run_id="testrun01",
+        metrics={"base_model": "Qwen2.5-1.5B", "overall_decoder_bpw": 0.45, "subbit_ppl": 586.83},
+    )
+    assert out_path.exists()
+    lines = out_path.read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 1
+    row = json.loads(lines[0])
+    assert row["run_id"] == "testrun01"
+    assert row["record_type"] == "hf_ptq_runs"
+    assert row["base_model"] == "Qwen2.5-1.5B"
+    assert "timestamp_utc" in row
+    assert "gpu_name" in row
+    assert "subbit_version" in row
