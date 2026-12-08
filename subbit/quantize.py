@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import gc
 import math
 import time
@@ -12,6 +13,15 @@ import torch.nn.functional as F
 from subbit import format as subbit_format
 from subbit.format import pack_binary_matrix
 from subbit.layers import FactorMode, FactorizedBinaryLinear
+
+
+def _release_host_mem() -> None:
+    """Force GC and ask glibc to return freed heap arenas to the OS."""
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
 
 
 def _ste_sign(x: torch.Tensor) -> torch.Tensor:
@@ -31,6 +41,19 @@ def _cast_floats(obj, dtype: torch.dtype):
         return [_cast_floats(x, dtype) for x in obj]
     if isinstance(obj, dict):
         return {k: _cast_floats(v, dtype) for k, v in obj.items()}
+    return obj
+
+
+def _move_to_device(obj, device: torch.device | str):
+    """Recursively move tensors inside nested args/kwargs to target device."""
+    if isinstance(obj, torch.Tensor):
+        return obj.to(device)
+    if isinstance(obj, tuple):
+        return tuple(_move_to_device(x, device) for x in obj)
+    if isinstance(obj, list):
+        return [_move_to_device(x, device) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _move_to_device(v, device) for k, v in obj.items()}
     return obj
 
 
@@ -109,17 +132,20 @@ def _distill_binary_forward(self: FactorizedBinaryLinear, x: torch.Tensor) -> to
 
 
 def _safe_cholesky(h_mat: torch.Tensor) -> torch.Tensor:
-    """Compute damped Cholesky factor L such that H + damp*I = L @ L^T."""
+    """Compute damped Cholesky factor L such that H + damp*I = L @ L^T with low peak VRAM."""
     h_sym = 0.5 * (h_mat + h_mat.t())
     diag_mean = h_sym.diagonal().mean().clamp_min(1e-4)
     for frac in (0.01, 0.05, 0.1, 0.5):
-        try:
-            h_d = h_sym.clone()
-            h_d.diagonal().add_(frac * diag_mean)
-            return torch.linalg.cholesky(h_d)
-        except torch.linalg.LinAlgError:
-            continue
-    return torch.eye(h_sym.shape[0], device=h_sym.device, dtype=torch.float32) * diag_mean.sqrt()
+        h_d = h_sym.clone()
+        h_d.diagonal().add_(frac * diag_mean)
+        l_chol, info = torch.linalg.cholesky_ex(h_d)
+        del h_d
+        if int(info.item()) == 0:
+            del h_sym
+            return l_chol
+        del l_chol
+    del h_sym
+    return torch.eye(h_mat.shape[0], device=h_mat.device, dtype=torch.float32) * diag_mean.sqrt()
 
 
 def _solve_g_hessian_cg(
@@ -233,8 +259,9 @@ def _init_binary_factors_hessian(
     eff_rank = max(32, min(rank, max_valid_rank))
 
     if h_cpu is not None:
-        h_mat = h_cpu.to(device=device, dtype=torch.float32)
-        l_chol = _safe_cholesky(h_mat)
+        h_raw = h_cpu.to(device=device, dtype=torch.float32)
+        l_chol = _safe_cholesky(h_raw)
+        del h_raw
         h_mat = l_chol @ l_chol.t()
         w_l = w @ l_chol
     else:
@@ -448,6 +475,73 @@ def _exact_topk_tail_kl(
 
 
 @torch.no_grad()
+def _capture_layer0_inputs(
+    model: nn.Module,
+    token_batches: Sequence[torch.Tensor],
+    device: torch.device,
+    offload: bool,
+    per_batch_kwargs: bool = False,
+) -> tuple[list[torch.Tensor], dict | list[dict]]:
+    """
+    Capture exact hidden states & kwargs entering model.model.layers[0].
+    When offload=True, temporarily moves only embed_tokens and rotary_emb onto device.
+    """
+    layers = model.model.layers
+    inps: list[torch.Tensor] = []
+    kwargs_out: list[dict] = []
+    captured_single: dict = {}
+
+    class _StopForward(Exception):
+        pass
+
+    def _catcher(_mod, args, kwargs):
+        h = args[0] if len(args) > 0 else kwargs["hidden_states"]
+        inps.append(h.detach().cpu() if offload else h.detach().clone())
+        if per_batch_kwargs or not captured_single:
+            clean_kw = {}
+            for k, v in kwargs.items():
+                if k in ("hidden_states", "past_key_values"):
+                    continue
+                clean_kw[k] = _move_to_device(v, "cpu") if (offload and per_batch_kwargs) else v
+            clean_kw["use_cache"] = False
+            if per_batch_kwargs:
+                kwargs_out.append(clean_kw)
+            else:
+                captured_single.update(clean_kw)
+        raise _StopForward()
+
+    embed = (
+        model.get_input_embeddings()
+        if hasattr(model, "get_input_embeddings")
+        else model.model.embed_tokens
+    )
+    rotary = getattr(model.model, "rotary_emb", None)
+
+    if offload:
+        embed.to(device)
+        if rotary is not None:
+            rotary.to(device)
+
+    hook = layers[0].register_forward_pre_hook(_catcher, with_kwargs=True)
+    try:
+        for batch_ids in token_batches:
+            try:
+                model(input_ids=batch_ids.to(device), use_cache=False)
+            except _StopForward:
+                pass
+    finally:
+        hook.remove()
+        if offload:
+            embed.to("cpu")
+            if rotary is not None:
+                rotary.to("cpu")
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+
+    return inps, (kwargs_out if per_batch_kwargs else captured_single)
+
+
+@torch.no_grad()
 def capture_teacher_top_logits(
     model: nn.Module,
     token_chunks: torch.Tensor,
@@ -464,10 +558,52 @@ def capture_teacher_top_logits(
         batch = token_chunks[i : i + batch_size].to(device)
         logits = model(input_ids=batch, use_cache=False).logits.float()
         lse = torch.logsumexp(logits, dim=-1)
-        vals, ids = torch.topk(logits, k=top_k, dim=-1)
+        vals, ids = torch.topk(logits, k=min(top_k, logits.shape[-1]), dim=-1)
         vals_list.append(vals.to(torch.float16).cpu())
         ids_list.append(ids.to(torch.int32).cpu())
         lse_list.append(lse.to(torch.float32).cpu())
+    return (
+        torch.cat(vals_list, dim=0),
+        torch.cat(ids_list, dim=0),
+        torch.cat(lse_list, dim=0),
+    )
+
+
+@torch.no_grad()
+def _compute_teacher_logits_from_hidden(
+    model: nn.Module,
+    final_h_chunks: list[torch.Tensor],
+    device: torch.device,
+    top_k: int = 64,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Compute exact top-K teacher logits + LSE from the final FP16 hidden states
+    already produced by the last transformer block (1 sequence at a time to cap VRAM).
+    """
+    norm = getattr(model.model, "norm", None)
+    lm_head = (
+        model.get_output_embeddings()
+        if hasattr(model, "get_output_embeddings")
+        else model.lm_head
+    )
+
+    vals_list, ids_list, lse_list = [], [], []
+    for x_batch in final_h_chunks:
+        for j in range(x_batch.shape[0]):
+            h = x_batch[j : j + 1].to(device)
+            if norm is not None:
+                h = norm(h)
+            logits = lm_head(h).float()
+            lse = torch.logsumexp(logits, dim=-1)
+            vals, ids = torch.topk(logits, k=min(top_k, logits.shape[-1]), dim=-1)
+            vals_list.append(vals.to(torch.float16).cpu())
+            ids_list.append(ids.to(torch.int32).cpu())
+            lse_list.append(lse.to(torch.float32).cpu())
+            del h, logits
+
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
     return (
         torch.cat(vals_list, dim=0),
         torch.cat(ids_list, dim=0),
@@ -492,7 +628,10 @@ def distill_packed_scales_kl(
     in int32. Strictly monotonic via Step-0 baseline + best-checkpoint guard.
     """
     device = next(model.parameters()).device
-    amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    use_cuda = device.type == "cuda"
+    amp_dtype = (
+        torch.bfloat16 if (use_cuda and torch.cuda.is_bf16_supported()) else torch.float16
+    )
     was_training = model.training
 
     for p in model.parameters():
@@ -555,7 +694,10 @@ def distill_packed_scales_kl(
             t_ids = teacher_ids[sl].to(device, dtype=torch.long)
             t_lse = teacher_lse[sl].to(device, dtype=torch.float32)
 
-            with torch.amp.autocast("cuda", dtype=amp_dtype):
+            if use_cuda:
+                with torch.amp.autocast("cuda", dtype=amp_dtype):
+                    s_logits = model(input_ids=x_ids, use_cache=False).logits
+            else:
                 s_logits = model(input_ids=x_ids, use_cache=False).logits
             s_logits_f = s_logits.float()
 
@@ -629,7 +771,10 @@ def distill_packed_scales_kl(
                     t_ids = teacher_ids[sl].to(device, dtype=torch.long)
                     t_lse = teacher_lse[sl].to(device, dtype=torch.float32)
 
-                    with torch.amp.autocast("cuda", dtype=amp_dtype):
+                    if use_cuda:
+                        with torch.amp.autocast("cuda", dtype=amp_dtype):
+                            s_logits = model(input_ids=x_ids, use_cache=False).logits
+                    else:
                         s_logits = model(input_ids=x_ids, use_cache=False).logits
 
                     loss = _exact_topk_tail_kl(s_logits.float(), t_vals, t_ids, t_lse) / grad_accum
@@ -704,8 +849,9 @@ def distill_packed_scales_kl(
                     p.requires_grad_(False)
 
     del trainable, mult_params, other_params, best_snap
-    gc.collect()
-    torch.cuda.empty_cache()
+    _release_host_mem()
+    if use_cuda:
+        torch.cuda.empty_cache()
     return init_kl, best_kl
 
 
@@ -722,61 +868,57 @@ def quantize_model_blockwise(
     batch_size: int = 8,
     lr: float = 1e-2,
     skip_blocks: set[int] | None = None,
+    offload: bool = False,
+    device: str | torch.device | None = None,
 ) -> tuple[int, int, int, list[float]]:
     """
     Full calibrated sub-1-bit PTQ pipeline:
-      1. Cache FP16 teacher top-64 logits + exact logsumexp for T=1.0 KL distillation
+      1. Capture Layer 0 activations
       2. Per-block Hessian Cholesky Binary SVD init + channel-balanced 2-stage STE
-      3. End-to-end exact top-64 + tail KL scale distillation (strictly monotonic)
+      3. Cache exact top-64 teacher logits + LSE (reusing final block hidden states on offload)
+      4. End-to-end exact T=1.0 top-64 + tail KL scale distillation (strictly monotonic)
+
+    When offload=True, keeps the full FP16 model and calibration activations in host CPU RAM
+    and streams one transformer block at a time onto `device` (enabling 1.5B–3B PTQ on 4 GB GPUs).
     """
     if not hasattr(model, "model") or not hasattr(model.model, "layers"):
         raise ValueError("Expected a Hugging Face CausalLM with model.model.layers")
 
-    device = next(model.parameters()).device
+    if device is None:
+        if offload:
+            target_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        else:
+            target_device = next(model.parameters()).device
+    else:
+        target_device = torch.device(device)
+
     layers = model.model.layers
     token_chunks = _make_calib_chunks(tokenizer, calib_texts, num_samples, seq_len, batch_size)
+    token_batches = [
+        token_chunks[i : i + batch_size] for i in range(0, token_chunks.shape[0], batch_size)
+    ]
 
-    # 1. Cache compact teacher top-64 logits + exact LSE before modifying any weights
+    # 1. Capture exact HF inputs & kwargs entering layer 0
+    fp16_inps, captured_kwargs = _capture_layer0_inputs(
+        model, token_batches, target_device, offload=offload, per_batch_kwargs=False
+    )
+    kwargs_fp16 = captured_kwargs
+    kwargs_fp32 = _cast_floats(captured_kwargs, torch.float32)
+
+    # 2. For GPU-resident models, cache teacher top-64 logits before modifying weights.
+    #    For offload=True, defer until after the last block to reuse final fp16_inps
+    #    and avoid a redundant 28-block CPU-RAM spike.
     teacher_vals, teacher_ids, teacher_lse = (None, None, None)
-    if distill_steps > 0:
-        print(f"Caching FP16 teacher top-64 logits + LSE across {token_chunks.shape[0]} sequences...")
+    if distill_steps > 0 and not offload:
+        print(
+            f"Caching FP16 teacher top-64 logits + LSE across "
+            f"{token_chunks.shape[0]} sequences..."
+        )
         teacher_vals, teacher_ids, teacher_lse = capture_teacher_top_logits(
             model, token_chunks, top_k=64
         )
 
-    # 2. Capture exact HF inputs & kwargs entering layer 0
-    fp16_inps: list[torch.Tensor] = []
-    captured_kwargs: dict = {}
-
-    class _StopForward(Exception):
-        pass
-
-    def _catcher(_mod, args, kwargs):
-        h = args[0] if len(args) > 0 else kwargs["hidden_states"]
-        fp16_inps.append(h.detach().clone())
-        if not captured_kwargs:
-            for k, v in kwargs.items():
-                if k in ("hidden_states", "past_key_values"):
-                    continue
-                captured_kwargs[k] = v
-            captured_kwargs["use_cache"] = False
-        raise _StopForward()
-
-    hook = layers[0].register_forward_pre_hook(_catcher, with_kwargs=True)
-    try:
-        with torch.no_grad():
-            for i in range(0, token_chunks.shape[0], batch_size):
-                batch_ids = token_chunks[i : i + batch_size].to(device)
-                try:
-                    model(input_ids=batch_ids, use_cache=False)
-                except _StopForward:
-                    pass
-    finally:
-        hook.remove()
-
     quant_inps = [x.clone() for x in fp16_inps]
-    kwargs_fp16 = captured_kwargs
-    kwargs_fp32 = _cast_floats(captured_kwargs, torch.float32)
 
     total_replaced = 0
     total_dense_b = 0
@@ -787,10 +929,28 @@ def quantize_model_blockwise(
     for idx, block in enumerate(layers):
         t_blk = time.perf_counter()
 
+        if offload:
+            block.to(target_device)
+
         if skip_blocks and idx in skip_blocks:
             with torch.no_grad():
-                fp16_inps = [_run_block(block, x, kwargs_fp16).detach() for x in fp16_inps]
-                quant_inps = [_run_block(block, x, kwargs_fp16).detach() for x in quant_inps]
+                fp16_inps = [
+                    _run_block(block, x.to(target_device), kwargs_fp16).detach().cpu()
+                    if offload
+                    else _run_block(block, x, kwargs_fp16).detach()
+                    for x in fp16_inps
+                ]
+                quant_inps = [
+                    _run_block(block, x.to(target_device), kwargs_fp16).detach().cpu()
+                    if offload
+                    else _run_block(block, x, kwargs_fp16).detach()
+                    for x in quant_inps
+                ]
+            if offload:
+                block.to("cpu")
+                _release_host_mem()
+                if target_device.type == "cuda":
+                    torch.cuda.empty_cache()
             print(f"  Block {idx + 1:02d}/{len(layers)} | Kept in FP16 (outlier guard)")
             continue
 
@@ -818,7 +978,12 @@ def quantize_model_blockwise(
 
         try:
             with torch.no_grad():
-                fp16_outs = [_run_block(block, x, kwargs_fp16).detach() for x in fp16_inps]
+                fp16_outs = [
+                    _run_block(block, x.to(target_device), kwargs_fp16).detach().cpu()
+                    if offload
+                    else _run_block(block, x, kwargs_fp16).detach()
+                    for x in fp16_inps
+                ]
         finally:
             for hh in h_hooks:
                 hh.remove()
@@ -835,7 +1000,11 @@ def quantize_model_blockwise(
             ):
                 d_b = mod.weight.nbytes + (mod.bias.nbytes if mod.bias is not None else 0)
                 h_c = hessians_cpu.pop(full_name, None)
-                return STEQuantLinear(mod, h_c, rank=rank, mode=mode), d_b, 0
+                ste_layer = STEQuantLinear(mod, h_c, rank=rank, mode=mode)
+                del h_c
+                if target_device.type == "cuda":
+                    torch.cuda.empty_cache()
+                return ste_layer, d_b, 0
             return None, 0, 0
 
         replaced, dense_b, _ = _replace_in_block(block, _to_ste)
@@ -869,15 +1038,26 @@ def quantize_model_blockwise(
                     p.requires_grad_(True)
                     scale_params.append(p)
 
-        q_in_f32 = [x.float().clone() for x in quant_inps]
-        t_out_f32 = [y.float().clone() for y in fp16_outs]
-        num_batches = len(q_in_f32)
+        q_in_store = quant_inps if offload else [x.float().clone() for x in quant_inps]
+        t_out_store = fp16_outs if offload else [y.float().clone() for y in fp16_outs]
+        num_batches = len(q_in_store)
 
-        # Per-channel RMS scale prevents Qwen2.5's massive-activation channels from drowning out normal channels
+        def _get_batch_f32(b_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+            if offload:
+                return (
+                    q_in_store[b_idx].to(target_device, dtype=torch.float32),
+                    t_out_store[b_idx].to(target_device, dtype=torch.float32),
+                )
+            return q_in_store[b_idx], t_out_store[b_idx]
+
+        # Per-channel RMS scale prevents massive-activation channels from drowning out semantic channels
         with torch.no_grad():
-            ch_sq_sum = torch.zeros(t_out_f32[0].shape[-1], device=device, dtype=torch.float32)
+            ch_sq_sum = torch.zeros(
+                t_out_store[0].shape[-1], device=target_device, dtype=torch.float32
+            )
             n_tok = 0
-            for y_b in t_out_f32:
+            for b_i in range(num_batches):
+                _, y_b = _get_batch_f32(b_i)
                 y_flat = y_b.reshape(-1, y_b.shape[-1])
                 ch_sq_sum += y_flat.pow(2).sum(dim=0)
                 n_tok += y_flat.shape[0]
@@ -894,7 +1074,8 @@ def quantize_model_blockwise(
             raw_num, raw_den = 0.0, 0.0
             norm_num, norm_cnt = 0.0, 0
             with torch.no_grad():
-                for x_b, y_b in zip(q_in_f32, t_out_f32):
+                for b_i in range(num_batches):
+                    x_b, y_b = _get_batch_f32(b_i)
                     pred = _run_block(block, x_b, kwargs_fp32)
                     diff = pred - y_b
                     raw_num += float(diff.pow(2).sum().item())
@@ -923,9 +1104,10 @@ def quantize_model_blockwise(
             with torch.enable_grad():
                 for step in range(scale_steps):
                     b_idx = step % num_batches
+                    x_b, y_b = _get_batch_f32(b_idx)
                     opt_scales.zero_grad(set_to_none=True)
-                    pred = _run_block(block, q_in_f32[b_idx], kwargs_fp32)
-                    loss = _block_loss(pred, t_out_f32[b_idx])
+                    pred = _run_block(block, x_b, kwargs_fp32)
+                    loss = _block_loss(pred, y_b)
                     loss.backward()
                     torch.nn.utils.clip_grad_norm_(scale_params, 1.0)
                     opt_scales.step()
@@ -939,7 +1121,7 @@ def quantize_model_blockwise(
                                 k: v.detach().cpu().clone() for k, v in block.state_dict().items()
                             }
 
-            block.load_state_dict({k: v.to(device) for k, v in best_block_state.items()})
+            block.load_state_dict({k: v.to(target_device) for k, v in best_block_state.items()})
             scale_err = best_err
             del opt_scales, sched_scales
 
@@ -966,9 +1148,10 @@ def quantize_model_blockwise(
                 with torch.enable_grad():
                     for step in range(ste_steps):
                         b_idx = step % num_batches
+                        x_b, y_b = _get_batch_f32(b_idx)
                         opt_joint.zero_grad(set_to_none=True)
-                        pred = _run_block(block, q_in_f32[b_idx], kwargs_fp32)
-                        loss = _block_loss(pred, t_out_f32[b_idx])
+                        pred = _run_block(block, x_b, kwargs_fp32)
+                        loss = _block_loss(pred, y_b)
                         loss.backward()
                         torch.nn.utils.clip_grad_norm_(scale_params, 1.0)
                         opt_joint.step()
@@ -993,7 +1176,7 @@ def quantize_model_blockwise(
             ste_err = best_err
 
         # Restore best state, pack into int32 FactorizedBinaryLinear, restore FP16 norms
-        block.load_state_dict({k: v.to(device) for k, v in best_block_state.items()})
+        block.load_state_dict({k: v.to(target_device) for k, v in best_block_state.items()})
 
         def _to_packed(_full_name: str, mod: nn.Module):
             if isinstance(mod, STEQuantLinear):
@@ -1011,15 +1194,18 @@ def quantize_model_blockwise(
                     p.requires_grad_(False)
 
         with torch.no_grad():
-            new_quant_inps = [_run_block(block, x, kwargs_fp16).detach() for x in quant_inps]
+            new_quant_inps = []
             raw_num, raw_den = 0.0, 0.0
             norm_num, norm_cnt = 0.0, 0
-            for q, f in zip(new_quant_inps, fp16_outs):
-                diff = q.float() - f.float()
+            for q_in, f_out in zip(quant_inps, fp16_outs):
+                q_out = _run_block(block, q_in.to(target_device), kwargs_fp16).detach()
+                f_dev = f_out.to(target_device)
+                diff = q_out.float() - f_dev.float()
                 raw_num += float(diff.pow(2).sum().item())
-                raw_den += float(f.float().pow(2).sum().item())
+                raw_den += float(f_dev.float().pow(2).sum().item())
                 norm_num += float((diff / ch_scale).pow(2).sum().item())
-                norm_cnt += f.numel()
+                norm_cnt += f_dev.numel()
+                new_quant_inps.append(q_out.cpu() if offload else q_out)
             packed_err = (
                 0.5 * (raw_num / max(raw_den, 1e-8)) + 0.5 * (norm_num / max(norm_cnt, 1))
             ) ** 0.5
@@ -1028,8 +1214,14 @@ def quantize_model_blockwise(
         fp16_inps = fp16_outs
         quant_inps = new_quant_inps
 
-        del q_in_f32, t_out_f32, best_block_state, ste_modules, sign_params, scale_params
-        torch.cuda.empty_cache()
+        if offload:
+            block.to("cpu")
+
+        del q_in_store, t_out_store, best_block_state, ste_modules, sign_params, scale_params
+        if offload:
+            _release_host_mem()
+        if target_device.type == "cuda":
+            torch.cuda.empty_cache()
 
         print(
             f"  Block {idx + 1:02d}/{len(layers)} | "
@@ -1038,6 +1230,28 @@ def quantize_model_blockwise(
             f"({time.perf_counter() - t_blk:.1f}s)"
         )
 
+    del quant_inps, kwargs_fp16, kwargs_fp32
+    _release_host_mem()
+
+    # Move the now-compressed model onto target_device for teacher head pass, KL, & inference
+    if offload:
+        model.to(target_device)
+        _release_host_mem()
+        if target_device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    if offload and distill_steps > 0:
+        print(
+            f"Computing FP16 teacher top-64 logits + LSE from final hidden states "
+            f"across {token_chunks.shape[0]} sequences..."
+        )
+        teacher_vals, teacher_ids, teacher_lse = _compute_teacher_logits_from_hidden(
+            model, fp16_inps, device=target_device, top_k=64
+        )
+
+    del fp16_inps
+    _release_host_mem()
+
     # 4. End-to-End Exact T=1.0 Top-64 + Tail KL Distillation on packed scales & norms
     if (
         distill_steps > 0
@@ -1045,7 +1259,12 @@ def quantize_model_blockwise(
         and teacher_ids is not None
         and teacher_lse is not None
     ):
-        print(f"\nRunning end-to-end exact T=1.0 KL scale distillation ({distill_steps} steps)...")
+        kl_bs = 1 if offload else 2
+        kl_acc = 4 if offload else 2
+        print(
+            f"\nRunning end-to-end exact T=1.0 KL scale distillation "
+            f"({distill_steps} steps, bs={kl_bs}x{kl_acc})..."
+        )
         l_start, l_end = distill_packed_scales_kl(
             model,
             token_chunks,
@@ -1053,6 +1272,8 @@ def quantize_model_blockwise(
             teacher_ids,
             teacher_lse,
             steps=distill_steps,
+            batch_size=kl_bs,
+            grad_accum=kl_acc,
         )
         print(f"KL Distillation complete | exact KL: {l_start:.3f} -> {l_end:.3f}")
 
@@ -1066,23 +1287,92 @@ def evaluate_perplexity(
     text: str,
     seq_len: int = 512,
     max_tokens: int = 8192,
+    offload: bool = False,
+    device: str | torch.device | None = None,
 ) -> float:
-    """Compute sliding-chunk WikiText-2 perplexity cleanly inside 4 GB VRAM."""
-    device = next(model.parameters()).device
+    """
+    Compute sliding-chunk WikiText-2 perplexity cleanly inside 4 GB VRAM.
+    When offload=True, streams blocks one at a time onto `device` so 1.5B–3B+ FP16 baselines
+    can be evaluated without moving the full model onto GPU.
+    """
+    target_device = (
+        torch.device(device)
+        if device is not None
+        else (
+            torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            if offload
+            else next(model.parameters()).device
+        )
+    )
+
     ids = tokenizer(
         text[: max_tokens * 8], return_tensors="pt", add_special_tokens=False
     )["input_ids"][0, :max_tokens]
 
+    chunks = [
+        ids[start : start + seq_len].unsqueeze(0)
+        for start in range(0, ids.numel() - 1, seq_len)
+        if (ids[start : start + seq_len].numel() >= 2)
+    ]
+
+    if not offload:
+        nlls = []
+        total_tokens = 0
+        for chunk in chunks:
+            chunk = chunk.to(target_device)
+            out = model(input_ids=chunk, labels=chunk, use_cache=False)
+            n_pred = chunk.shape[1] - 1
+            nlls.append(out.loss.float() * n_pred)
+            total_tokens += n_pred
+        return float(torch.exp(torch.stack(nlls).sum() / max(total_tokens, 1)).item())
+
+    # Streaming block-by-block evaluation for FP16 models larger than VRAM
+    h_chunks, kw_list = _capture_layer0_inputs(
+        model, chunks, target_device, offload=True, per_batch_kwargs=True
+    )
+    for block in model.model.layers:
+        block.to(target_device)
+        next_h = []
+        for x_cpu, kw_cpu in zip(h_chunks, kw_list):
+            kw_dev = _move_to_device(kw_cpu, target_device)
+            next_h.append(_run_block(block, x_cpu.to(target_device), kw_dev).detach().cpu())
+        h_chunks = next_h
+        block.to("cpu")
+        if target_device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    norm = getattr(model.model, "norm", None)
+    lm_head = (
+        model.get_output_embeddings()
+        if hasattr(model, "get_output_embeddings")
+        else model.lm_head
+    )
+    if norm is not None:
+        norm.to(target_device)
+    lm_head.to(target_device)
+
     nlls = []
     total_tokens = 0
-
-    for start in range(0, ids.numel() - 1, seq_len):
-        chunk = ids[start : start + seq_len].unsqueeze(0).to(device)
-        if chunk.shape[1] < 2:
-            continue
-        out = model(input_ids=chunk, labels=chunk, use_cache=False)
-        n_pred = chunk.shape[1] - 1
-        nlls.append(out.loss.float() * n_pred)
-        total_tokens += n_pred
+    try:
+        for chunk, x_cpu in zip(chunks, h_chunks):
+            h = x_cpu.to(target_device)
+            if norm is not None:
+                h = norm(h)
+            logits = lm_head(h).float()
+            shift_logits = logits[:, :-1, :].reshape(-1, logits.shape[-1])
+            shift_labels = chunk[:, 1:].reshape(-1).to(target_device)
+            loss = F.cross_entropy(shift_logits, shift_labels)
+            n_pred = chunk.shape[1] - 1
+            nlls.append(loss * n_pred)
+            total_tokens += n_pred
+            del h, logits, shift_logits
+    finally:
+        if norm is not None:
+            norm.to("cpu")
+        lm_head.to("cpu")
+        del h_chunks, kw_list
+        _release_host_mem()
+        if target_device.type == "cuda":
+            torch.cuda.empty_cache()
 
     return float(torch.exp(torch.stack(nlls).sum() / max(total_tokens, 1)).item())

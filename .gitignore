@@ -233,3 +233,4 @@ checkpoints/
 __pycache__/
 *.db
 
+telemetry/
