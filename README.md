@@ -1,11 +1,11 @@
 # subbit-runtime
 
-[![CI](https://github.com/prastogi957/subbit-runtime/actions/workflows/ci.yml/badge.svg)](https://github.com/prastogi957/subbit-runtime/actions/workflows/ci.yml)
+[![CI](https://github.com/deltavram-org/subbit-runtime/actions/workflows/ci.yml/badge.svg)](https://github.com/deltavram-org/subbit-runtime/actions/workflows/ci.yml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.2%2B-EE4C2C.svg)](https://pytorch.org/)
 [![Triton](https://img.shields.io/badge/Triton-Fused%20Kernel-76B900.svg)](https://triton-lang.org/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/prastogi957/subbit-runtime/blob/main/LICENSE)
-[![Release](https://img.shields.io/github/v/tag/prastogi957/subbit-runtime?label=version)](https://github.com/prastogi957/subbit-runtime/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/deltavram-org/subbit-runtime/blob/main/LICENSE)
+[![Release](https://img.shields.io/github/v/tag/deltavram-org/subbit-runtime?label=version)](https://github.com/deltavram-org/subbit-runtime/releases)
 
 **Sub-1-bit LLM compression and fused OpenAI Triton inference engine built for low-VRAM consumer GPUs.**
 
@@ -93,10 +93,10 @@ Requires Linux (or WSL2 Ubuntu) with a CUDA-capable GPU and PyTorch + Triton.
 
 ```bash
 # Install directly from GitHub
-pip install "git+[https://github.com/prastogi957/subbit-runtime.git](https://github.com/prastogi957/subbit-runtime.git)"
+pip install "git+https://github.com/deltavram-org/subbit-runtime.git"
 
 # Or clone for local development + Hugging Face PTQ scripts
-git clone [https://github.com/prastogi957/subbit-runtime.git](https://github.com/prastogi957/subbit-runtime.git)
+git clone https://github.com/deltavram-org/subbit-runtime.git
 cd subbit-runtime
 python3 -m venv .venv
 source .venv/bin/activate

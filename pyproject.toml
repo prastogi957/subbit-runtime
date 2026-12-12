@@ -48,10 +48,10 @@ dev = [
 subbit-serve = "subbit.server:main"
 
 [project.urls]
-Homepage = "https://github.com/prastogi957/subbit-runtime"
-Repository = "https://github.com/prastogi957/subbit-runtime"
-Issues = "https://github.com/prastogi957/subbit-runtime/issues"
-Changelog = "https://github.com/prastogi957/subbit-runtime/releases"
+Homepage = "https://github.com/deltavram-org/subbit-runtime"
+Repository = "https://github.com/deltavram-org/subbit-runtime"
+Issues = "https://github.com/deltavram-org/subbit-runtime/issues"
+Changelog = "https://github.com/deltavram-org/subbit-runtime/releases"
 
 [tool.setuptools.packages.find]
 where = ["."]
